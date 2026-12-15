@@ -52,7 +52,23 @@ jobs:
           $sub = @(git -C deps/vst3sdk submodule status --recursive)
           if ($LASTEXITCODE -ne 0 -or ($sub | Where-Object { $_ -match '^[-+U]' })) { throw 'SDK submodule mismatch' }
           $sub | Set-Content sdk-submodules.txt
-      - name: Compile unchanged R6 and run portable tests
+      - name: Repair R6 SDK linkage (build configuration only)
+        shell: pwsh
+        run: |
+          $path = 'imported/Skell250-R6/CMakeLists.txt'
+          if ((Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne '49d1febbce5fc795289eda2f49e891c1c0d21344a7f79ab77ee38f45a11c6ec8') { throw 'Unexpected R6 CMake source' }
+          $s = [IO.File]::ReadAllText((Resolve-Path $path).Path)
+          $old = ' smtg_add_vst3plugin(Skell250 native/Plugin.cpp "${CMAKE_CURRENT_BINARY_DIR}/UiAssets.rc")'
+          $new = @'
+           set(public_sdk_SOURCE_DIR "${VST3_SDK_PATH}/public.sdk")
+           smtg_add_vst3plugin(Skell250 native/Plugin.cpp "${CMAKE_CURRENT_BINARY_DIR}/UiAssets.rc"
+             "${public_sdk_SOURCE_DIR}/source/vst/vstsinglecomponenteffect.cpp")
+           target_compile_definitions(Skell250 PRIVATE PROJECT_INCLUDES_VSTEDITCONTROLLER=1)
+          '@
+          if (!$s.Contains($old)) { throw 'Missing expected VST3 target declaration' }
+          [IO.File]::WriteAllText((Resolve-Path $path).Path,$s.Replace($old,$new))
+          Get-FileHash $path -Algorithm SHA256 | Format-List | Out-File cmake-linkage-sha256.txt
+      - name: Compile R6 with SDK linkage repair and run portable tests
         shell: pwsh
         run: |
           $sdk = (Resolve-Path deps/vst3sdk).Path
@@ -68,6 +84,7 @@ jobs:
           "CANDIDATE_BINARY=$binary" >> $env:GITHUB_ENV
           "source_archive_sha256=fc0effcaca274c587038b1586c459c02c435f8c0bc566cb09406793cd47cd0aa`nsource_commit=4ae5201878b561431b248176d531b4939559ce22`nworkflow_commit=$env:GITHUB_SHA`nsdk_commit=3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96" | Set-Content (Join-Path $out[0].FullName 'build-identity.txt')
           Copy-Item sdk-submodules.txt $out[0].FullName
+          Copy-Item cmake-linkage-sha256.txt $out[0].FullName
       - name: Native host regression and actual UI captures
         shell: pwsh
         run: |
