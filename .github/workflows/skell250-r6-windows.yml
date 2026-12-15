@@ -1,0 +1,251 @@
+name: Skell 250 R6 Windows owner qualification
+on:
+  push:
+    branches: [feature/forge-r6-windows-qualification]
+    paths: [inputs/Skell250_R6_Owner_Candidate.zip, 'inputs/r6-chunks/**', '.github/workflows/skell250-r6-windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify exact owner candidate
+        shell: pwsh
+        run: |
+          $zip = 'inputs/Skell250_R6_Owner_Candidate.zip'
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) {
+            $parts = @(Get-ChildItem 'inputs/r6-chunks' -File -Filter '*.part' | Sort-Object Name)
+            if ($parts.Count -ne 17) { throw 'Expected 17 exact R6 archive parts' }
+            for ($i = 0; $i -lt 17; $i++) {
+              $expectedName = '{0:D3}.part' -f $i
+              $expectedLength = if ($i -eq 16) { 16519 } else { 393216 }
+              if ($parts[$i].Name -ne $expectedName -or $parts[$i].Length -ne $expectedLength) { throw "Invalid archive part $i" }
+            }
+            $stream = [IO.File]::Open([IO.Path]::GetFullPath($zip), [IO.FileMode]::CreateNew)
+            try {
+              foreach ($part in $parts) {
+                $inputStream = [IO.File]::OpenRead($part.FullName)
+                try { $inputStream.CopyTo($stream) } finally { $inputStream.Dispose() }
+              }
+            } finally { $stream.Dispose() }
+          }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'fc0effcaca274c587038b1586c459c02c435f8c0bc566cb09406793cd47cd0aa') { throw 'R6 archive SHA256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath imported
+      - name: Recover the Forge-pinned Steinberg SDK
+        uses: actions/checkout@v5
+        with:
+          repository: steinbergmedia/vst3sdk
+          ref: 3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96
+          submodules: recursive
+          path: deps/vst3sdk
+          persist-credentials: false
+      - name: Verify SDK identity
+        shell: pwsh
+        run: |
+          $actual = git -C deps/vst3sdk rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -ne '3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96') { throw 'Unexpected SDK checkout' }
+          $sub = @(git -C deps/vst3sdk submodule status --recursive)
+          if ($LASTEXITCODE -ne 0 -or ($sub | Where-Object { $_ -match '^[-+U]' })) { throw 'SDK submodule mismatch' }
+          $sub | Set-Content sdk-submodules.txt
+      - name: Repair R6 SDK linkage (build configuration only)
+        shell: pwsh
+        run: |
+          $path = 'imported/Skell250-R6/CMakeLists.txt'
+          if ((Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne '49d1febbce5fc795289eda2f49e891c1c0d21344a7f79ab77ee38f45a11c6ec8') { throw 'Unexpected R6 CMake source' }
+          $s = [IO.File]::ReadAllText((Resolve-Path $path).Path)
+          $old = ' smtg_add_vst3plugin(Skell250 native/Plugin.cpp "${CMAKE_CURRENT_BINARY_DIR}/UiAssets.rc")'
+          $new = @'
+           set(public_sdk_SOURCE_DIR "${VST3_SDK_PATH}/public.sdk")
+           # Validator runs as an explicit mandatory CI gate, outside MSBuild post-build output parsing.
+           set(SMTG_RUN_VST_VALIDATOR OFF)
+           smtg_add_vst3plugin(Skell250 native/Plugin.cpp "${CMAKE_CURRENT_BINARY_DIR}/UiAssets.rc"
+             "${public_sdk_SOURCE_DIR}/source/vst/vstsinglecomponenteffect.cpp")
+           target_compile_definitions(Skell250 PRIVATE PROJECT_INCLUDES_VSTEDITCONTROLLER=1)
+           if(NOT TARGET validator)
+             message(FATAL_ERROR "Mandatory Steinberg validator target unavailable")
+           endif()
+           add_dependencies(Skell250 validator)
+          '@
+          if (!$s.Contains($old)) { throw 'Missing expected VST3 target declaration' }
+          [IO.File]::WriteAllText((Resolve-Path $path).Path,$s.Replace($old,$new))
+          Get-FileHash $path -Algorithm SHA256 | Format-List | Out-File cmake-linkage-sha256.txt
+      - name: Compile R6 with SDK linkage repair and run portable tests
+        shell: pwsh
+        run: |
+          $sdk = (Resolve-Path deps/vst3sdk).Path
+          & imported/Skell250-R6/scripts/build-windows-private.ps1 -SdkPath $sdk -SkipNativeHost
+          $out = @(Get-ChildItem imported/Skell250-R6 -Directory -Filter 'private-test-*')
+          if ($out.Count -ne 1) { throw 'Expected exactly one candidate output' }
+          $binary = Join-Path $out[0].FullName 'Skell250.vst3/Contents/x86_64-win/Skell250.vst3'
+          $b = [IO.File]::ReadAllBytes($binary)
+          if ($b.Length -lt 64 -or $b[0] -ne 77 -or $b[1] -ne 90) { throw 'Missing DOS header' }
+          $p = [BitConverter]::ToInt32($b,60)
+          if ($p -lt 64 -or $p -gt $b.Length-26 -or [BitConverter]::ToUInt32($b,$p) -ne 0x4550 -or [BitConverter]::ToUInt16($b,$p+4) -ne 0x8664 -or [BitConverter]::ToUInt16($b,$p+24) -ne 0x20b) { throw 'Expected AMD64 PE32+ plugin' }
+          "CANDIDATE_DIR=$($out[0].FullName)" >> $env:GITHUB_ENV
+          "CANDIDATE_BINARY=$binary" >> $env:GITHUB_ENV
+          "source_archive_sha256=fc0effcaca274c587038b1586c459c02c435f8c0bc566cb09406793cd47cd0aa`nsource_commit=4ae5201878b561431b248176d531b4939559ce22`nworkflow_commit=$env:GITHUB_SHA`nsdk_commit=3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96" | Set-Content (Join-Path $out[0].FullName 'build-identity.txt')
+          Copy-Item sdk-submodules.txt $out[0].FullName
+          Copy-Item cmake-linkage-sha256.txt $out[0].FullName
+      - name: Mandatory standalone Steinberg validator
+        shell: pwsh
+        run: |
+          $out = $env:CANDIDATE_DIR
+          $validators = @(Get-ChildItem imported/Skell250-R6/build-win-private -Recurse -File -Filter validator.exe)
+          if ($validators.Count -ne 1) { throw 'Expected exactly one SDK validator' }
+          $bundle = Join-Path $out 'Skell250.vst3'
+          $log = Join-Path $out 'validator.log'
+          $p = Start-Process -FilePath $validators[0].FullName -ArgumentList ('"'+$bundle+'"') -PassThru -RedirectStandardOutput $log -RedirectStandardError (Join-Path $out 'validator.stderr.log')
+          if (!$p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; throw 'Validator timed out' }
+          $p.Refresh()
+          $lines = @(Get-Content -LiteralPath $log)
+          $stderr = @(Get-Content -LiteralPath (Join-Path $out 'validator.stderr.log'))
+          $summary = @($lines | Where-Object { $_ -match '^Result:\s+(\d+) tests passed, 0 tests failed\s*
+        shell: pwsh
+        run: |
+          $out = $env:CANDIDATE_DIR
+          $hosts = @(Get-ChildItem imported/Skell250-R6/build-win-private -Recurse -File -Filter skell250_windows_host.exe)
+          if ($hosts.Count -ne 1) { throw 'Missing unique host test' }
+          $profile = Join-Path $out 'isolated-profile'
+          New-Item $profile -ItemType Directory | Out-Null
+          $env:LOCALAPPDATA=$profile; $env:TEMP=$profile; $env:TMP=$profile
+          $env:EMT250_TEST_IMAGE=Join-Path $out 'panel.bmp'
+          $env:EMT250_TEST_POPUP=Join-Path $out 'browser.bmp'
+          $p=Start-Process -FilePath $hosts[0].FullName -ArgumentList ('"'+$env:CANDIDATE_BINARY+'"') -PassThru -RedirectStandardOutput (Join-Path $out 'host.stdout.log') -RedirectStandardError (Join-Path $out 'host.stderr.log')
+          'FAILED OR INCOMPLETE: native host; inspect logs.' | Set-Content (Join-Path $out 'host-status.txt')
+          if (!$p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; throw 'Host test timed out' }
+          $p.Refresh()
+          if ($p.ExitCode -ne 0) { throw "Host regression failed ($($p.ExitCode))" }
+          foreach ($capture in @('panel.bmp','browser.bmp')) { if (!(Test-Path (Join-Path $out $capture) -PathType Leaf)) { throw "Missing capture: $capture" } }
+          'PASS: native host; capture inspection and FL Studio testing still required.' | Set-Content (Join-Path $out 'host-status.txt')
+      - name: Upload owner test candidate and evidence (not a release)
+        if: ${{ success() && env.CANDIDATE_DIR != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skell250-R6-Windows-Owner-Candidate
+          path: |
+            ${{ env.CANDIDATE_DIR }}/Skell250.vst3/**
+            ${{ env.CANDIDATE_DIR }}/*.txt
+            ${{ env.CANDIDATE_DIR }}/*.md
+            ${{ env.CANDIDATE_DIR }}/*.log
+            ${{ env.CANDIDATE_DIR }}/*.bmp
+          if-no-files-found: error
+          retention-days: 7
+ })
+          if ($p.ExitCode -ne 0 -or $summary.Count -ne 1) { throw "Validator failed or missing successful summary (exit $($p.ExitCode))" }
+          if ($summary[0] -notmatch '^Result:\s+([0-9]+) tests passed, 0 tests failed' -or [int]$Matches[1] -lt 47) { throw 'Unexpectedly low test coverage' }
+          $expected = '^\s*(?:ERROR:\s*)?IAudioProcessor::setupProcessing \(\.\.\) failed for samplerate (?:1234\.568|1234567\.800) Hz!\s*
+        shell: pwsh
+        run: |
+          $out = $env:CANDIDATE_DIR
+          $hosts = @(Get-ChildItem imported/Skell250-R6/build-win-private -Recurse -File -Filter skell250_windows_host.exe)
+          if ($hosts.Count -ne 1) { throw 'Missing unique host test' }
+          $profile = Join-Path $out 'isolated-profile'
+          New-Item $profile -ItemType Directory | Out-Null
+          $env:LOCALAPPDATA=$profile; $env:TEMP=$profile; $env:TMP=$profile
+          $env:EMT250_TEST_IMAGE=Join-Path $out 'panel.bmp'
+          $env:EMT250_TEST_POPUP=Join-Path $out 'browser.bmp'
+          $p=Start-Process -FilePath $hosts[0].FullName -ArgumentList ('"'+$env:CANDIDATE_BINARY+'"') -PassThru -RedirectStandardOutput (Join-Path $out 'host.stdout.log') -RedirectStandardError (Join-Path $out 'host.stderr.log')
+          'FAILED OR INCOMPLETE: native host; inspect logs.' | Set-Content (Join-Path $out 'host-status.txt')
+          if (!$p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; throw 'Host test timed out' }
+          $p.Refresh()
+          if ($p.ExitCode -ne 0) { throw "Host regression failed ($($p.ExitCode))" }
+          foreach ($capture in @('panel.bmp','browser.bmp')) { if (!(Test-Path (Join-Path $out $capture) -PathType Leaf)) { throw "Missing capture: $capture" } }
+          'PASS: native host; capture inspection and FL Studio testing still required.' | Set-Content (Join-Path $out 'host-status.txt')
+      - name: Upload owner test candidate and evidence (not a release)
+        if: ${{ always() && env.CANDIDATE_DIR != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skell250-R6-Windows-Owner-Candidate
+          path: |
+            ${{ env.CANDIDATE_DIR }}/Skell250.vst3/**
+            ${{ env.CANDIDATE_DIR }}/*.txt
+            ${{ env.CANDIDATE_DIR }}/*.md
+            ${{ env.CANDIDATE_DIR }}/*.log
+            ${{ env.CANDIDATE_DIR }}/*.bmp
+          if-no-files-found: error
+          retention-days: 7
+
+          $unexpected = @(($lines + $stderr) | Where-Object { $_ -match '(?i)(\berror\b|\bfailed\b|invalid module)' -and $_ -notmatch $expected -and $_ -notmatch '^Result:\s+\d+ tests passed, 0 tests failed\s*
+        shell: pwsh
+        run: |
+          $out = $env:CANDIDATE_DIR
+          $hosts = @(Get-ChildItem imported/Skell250-R6/build-win-private -Recurse -File -Filter skell250_windows_host.exe)
+          if ($hosts.Count -ne 1) { throw 'Missing unique host test' }
+          $profile = Join-Path $out 'isolated-profile'
+          New-Item $profile -ItemType Directory | Out-Null
+          $env:LOCALAPPDATA=$profile; $env:TEMP=$profile; $env:TMP=$profile
+          $env:EMT250_TEST_IMAGE=Join-Path $out 'panel.bmp'
+          $env:EMT250_TEST_POPUP=Join-Path $out 'browser.bmp'
+          $p=Start-Process -FilePath $hosts[0].FullName -ArgumentList ('"'+$env:CANDIDATE_BINARY+'"') -PassThru -RedirectStandardOutput (Join-Path $out 'host.stdout.log') -RedirectStandardError (Join-Path $out 'host.stderr.log')
+          'FAILED OR INCOMPLETE: native host; inspect logs.' | Set-Content (Join-Path $out 'host-status.txt')
+          if (!$p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; throw 'Host test timed out' }
+          $p.Refresh()
+          if ($p.ExitCode -ne 0) { throw "Host regression failed ($($p.ExitCode))" }
+          foreach ($capture in @('panel.bmp','browser.bmp')) { if (!(Test-Path (Join-Path $out $capture) -PathType Leaf)) { throw "Missing capture: $capture" } }
+          'PASS: native host; capture inspection and FL Studio testing still required.' | Set-Content (Join-Path $out 'host-status.txt')
+      - name: Upload owner test candidate and evidence (not a release)
+        if: ${{ always() && env.CANDIDATE_DIR != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skell250-R6-Windows-Owner-Candidate
+          path: |
+            ${{ env.CANDIDATE_DIR }}/Skell250.vst3/**
+            ${{ env.CANDIDATE_DIR }}/*.txt
+            ${{ env.CANDIDATE_DIR }}/*.md
+            ${{ env.CANDIDATE_DIR }}/*.log
+            ${{ env.CANDIDATE_DIR }}/*.bmp
+          if-no-files-found: error
+          retention-days: 7
+ })
+          if ($unexpected.Count -ne 0) { $unexpected | Write-Host; throw 'Unexpected validator error; inspect full logs' }
+          foreach ($rate in @('22050','32000','44100','48000','88200','96000','192000','384000')) {
+            if (!($lines | Where-Object { $_ -match ("(?:^|\s)" + $rate + "\s+Hz - processed successfully!") })) { throw "Missing supported rate evidence: $rate" }
+          }
+          @('PASS: mandatory Steinberg validator', $summary[0], 'Out-of-range rate rejections at 1234.568 and 1234567.800 Hz are permitted; complete log retained.', 'Supported production rates checked: 22050 through 384000 Hz.') | Set-Content (Join-Path $out 'validator-status.txt')
+      - name: Native host regression and actual UI captures
+        shell: pwsh
+        run: |
+          $out = $env:CANDIDATE_DIR
+          $hosts = @(Get-ChildItem imported/Skell250-R6/build-win-private -Recurse -File -Filter skell250_windows_host.exe)
+          if ($hosts.Count -ne 1) { throw 'Missing unique host test' }
+          $profile = Join-Path $out 'isolated-profile'
+          New-Item $profile -ItemType Directory | Out-Null
+          $env:LOCALAPPDATA=$profile; $env:TEMP=$profile; $env:TMP=$profile
+          $env:EMT250_TEST_IMAGE=Join-Path $out 'panel.bmp'
+          $env:EMT250_TEST_POPUP=Join-Path $out 'browser.bmp'
+          $p=Start-Process -FilePath $hosts[0].FullName -ArgumentList ('"'+$env:CANDIDATE_BINARY+'"') -PassThru -RedirectStandardOutput (Join-Path $out 'host.stdout.log') -RedirectStandardError (Join-Path $out 'host.stderr.log')
+          'FAILED OR INCOMPLETE: native host; inspect logs.' | Set-Content (Join-Path $out 'host-status.txt')
+          if (!$p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; throw 'Host test timed out' }
+          $p.Refresh()
+          if ($p.ExitCode -ne 0) { throw "Host regression failed ($($p.ExitCode))" }
+          foreach ($capture in @('panel.bmp','browser.bmp')) { if (!(Test-Path (Join-Path $out $capture) -PathType Leaf)) { throw "Missing capture: $capture" } }
+          'PASS: native host; capture inspection and FL Studio testing still required.' | Set-Content (Join-Path $out 'host-status.txt')
+      - name: Upload owner test candidate and evidence (not a release)
+        if: ${{ always() && env.CANDIDATE_DIR != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skell250-R6-Windows-Owner-Candidate
+          path: |
+            ${{ env.CANDIDATE_DIR }}/Skell250.vst3/**
+            ${{ env.CANDIDATE_DIR }}/*.txt
+            ${{ env.CANDIDATE_DIR }}/*.md
+            ${{ env.CANDIDATE_DIR }}/*.log
+            ${{ env.CANDIDATE_DIR }}/*.bmp
+          if-no-files-found: error
+          retention-days: 7
+      - name: Preserve failed qualification diagnostics without binary
+        if: ${{ failure() && env.CANDIDATE_DIR != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skell250-R6-Qualification-Diagnostics
+          path: |
+            ${{ env.CANDIDATE_DIR }}/*.txt
+            ${{ env.CANDIDATE_DIR }}/*.log
+            ${{ env.CANDIDATE_DIR }}/*.bmp
+          if-no-files-found: error
+          retention-days: 7

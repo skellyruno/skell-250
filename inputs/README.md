@@ -1,0 +1,3 @@
+# R6 owner-cleared source input
+
+The original 6,307,975-byte ZIP is stored as 17 numbered binary parts under `r6-chunks/` due to the connector request-size limit. The Windows qualification workflow reconstructs the exact ZIP in numeric order and verifies SHA-256 `fc0effcaca274c587038b1586c459c02c435f8c0bc566cb09406793cd47cd0aa` before extracting or executing any source. No DSP, presets, artwork, or project files have been modified. A complete archive may also be provided at `inputs/Skell250_R6_Owner_Candidate.zip`; the same hash gate applies. The output is an owner-test candidate, not a production release.
