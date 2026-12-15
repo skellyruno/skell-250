@@ -2,7 +2,7 @@ name: Skell 250 R6 Windows owner qualification
 on:
   push:
     branches: [feature/forge-r6-windows-qualification]
-    paths: [inputs/Skell250_R6_Owner_Candidate.zip]
+    paths: [inputs/Skell250_R6_Owner_Candidate.zip, 'inputs/r6-chunks/**', '.github/workflows/skell250-r6-windows.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,7 +18,22 @@ jobs:
         shell: pwsh
         run: |
           $zip = 'inputs/Skell250_R6_Owner_Candidate.zip'
-          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) { throw 'Upload the exact R6 owner candidate archive to inputs/ first.' }
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) {
+            $parts = @(Get-ChildItem 'inputs/r6-chunks' -File -Filter '*.part' | Sort-Object Name)
+            if ($parts.Count -ne 17) { throw 'Expected 17 exact R6 archive parts' }
+            for ($i = 0; $i -lt 17; $i++) {
+              $expectedName = '{0:D3}.part' -f $i
+              $expectedLength = if ($i -eq 16) { 16519 } else { 393216 }
+              if ($parts[$i].Name -ne $expectedName -or $parts[$i].Length -ne $expectedLength) { throw "Invalid archive part $i" }
+            }
+            $stream = [IO.File]::Open([IO.Path]::GetFullPath($zip), [IO.FileMode]::CreateNew)
+            try {
+              foreach ($part in $parts) {
+                $inputStream = [IO.File]::OpenRead($part.FullName)
+                try { $inputStream.CopyTo($stream) } finally { $inputStream.Dispose() }
+              }
+            } finally { $stream.Dispose() }
+          }
           if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'fc0effcaca274c587038b1586c459c02c435f8c0bc566cb09406793cd47cd0aa') { throw 'R6 archive SHA256 mismatch' }
           Expand-Archive -LiteralPath $zip -DestinationPath imported
       - name: Recover the Forge-pinned Steinberg SDK
